@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PHOENIX SYSTEM アプリ</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 20px; }
+    .container { max-width: 960px; margin: 0 auto; display: grid; gap: 16px; }
+    .card { background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 16px; }
+    h1, h2, h3 { margin: 0 0 10px; }
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 12px; }
+    label { display: block; font-size: 13px; color: #94a3b8; margin-top: 8px; }
+    input, select, button { width: 100%; box-sizing: border-box; margin-top: 4px; padding: 8px 10px; border-radius: 6px; border: 1px solid #475569; background: #0f172a; color: #f8fafc; }
+    button { background: #2563eb; border: none; font-weight: bold; cursor: pointer; margin-top: 12px; }
+    button:hover { background: #1d4ed8; }
+    .badge { display: inline-block; padding: 4px 10px; border-radius: 999px; background: #065f46; color: #a7f3d0; font-size: 13px; font-weight: bold; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; word-break: break-all; background: #0b1120; padding: 8px; border-radius: 6px; border: 1px solid #334155; }
+    ul { margin: 8px 0 0; padding-left: 20px; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="card">
+      <h1>PHOENIX SYSTEM コントロールアプリ</h1>
+      <div>AIM PHOENIX メンバーシップ残高: <span class="badge" id="pointsDisplay">50,000 pt</span> / APIエンジニア枠: <strong>$10/月</strong></div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <h2>1. API創造PROJECT & アドレス発行</h2>
+        <label>プロジェクト開始ファイル名</label>
+        <input id="fileNameInput" type="text" value="phoenix_mt5_nft_bridge_v1.py" />
+
+        <label>APIベースURL</label>
+        <input id="baseUrlInput" type="text" value="https://api.phoenix-engine.local" />
+
+        <button onclick="generateApiProject()">ファイル名からAPIアドレスを生成＆記録</button>
+
+        <label>発行されたAPIアドレス</label>
+        <div class="mono" id="apiAddressOut">-</div>
+        <div class="mono" id="projectMetaOut" style="margin-top:8px;">プロジェクト未生成</div>
+      </div>
+
+      <div class="card">
+        <h2>2. APIサーバー・ブローカー・MT5連携設定</h2>
+        <label>APIサーバー選択</label>
+        <select id="apiServerSelect">
+          <option value="https://api-jp-east-01.phoenix.local">JP-East-01（低遅延・メイン）</option>
+          <option value="https://api-sg-01.phoenix.local">SG-01（アジア予備）</option>
+          <option value="custom">カスタムサーバー（手動入力）</option>
+        </select>
+
+        <label>ブローカー選択（自由選択）</label>
+        <input id="brokerInput" type="text" value="CustomBroker-Live" />
+
+        <label>MT5アップロードファイル名</label>
+        <input id="mt5FileInput" type="text" value="mt5setup.exe" />
+
+        <button onclick="saveConnectionSetup()">連携設定を保存（ポイント消費テスト -500pt）</button>
+        <div class="mono" id="aiCheckPromptOut" style="margin-top:10px;">
+          時間軸AI確認プロンプト: 選択したブローカー・生成AI・NFT仕様の最新情報をAIに照会してください。
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>3. マインドマップ・ロードマップ（画像/動画/音楽/FX/NFT）</h2>
+      <label>ロードマップ項目を追加</label>
+      <input id="nodeInput" type="text" placeholder="例: 音楽生成→NFTメタデータ連携→MT5シグナル配信" />
+      <button onclick="addRoadmapNode()">ロードマップに追加</button>
+      <ul id="roadmapList"></ul>
+    </div>
+  </div>
+
+  <script>
+    const state = JSON.parse(localStorage.getItem("phoenix_app_state") || "null") || {
+      points: 50000,
+      nodes: [
+        "AIM PHOENIX 50,000pt 付与＆権限管理",
+        "画像・動画・音楽 自動生成パイプライン",
+        "MT5×ブローカー接続＆FX/NFT連携"
+      ]
+    };
+
+    function render() {
+      document.getElementById("pointsDisplay").textContent = state.points.toLocaleString() + " pt";
+      const ul = document.getElementById("roadmapList");
+      ul.innerHTML = "";
+      state.nodes.forEach((n) => {
+        const li = document.createElement("li");
+        li.textContent = n;
+        ul.appendChild(li);
+      });
+      localStorage.setItem("phoenix_app_state", JSON.stringify(state));
+    }
+
+    async function generateApiProject() {
+      const fileName = document.getElementById("fileNameInput").value.trim() || "phoenix_project_v1.py";
+      const baseUrl = document.getElementById("baseUrlInput").value.trim().replace(/\/+$/, "");
+      const stem = fileName.replace(/\.[^/.]+$/, "");
+      const encoder = new TextEncoder();
+      const hashBuf = await crypto.subtle.digest("SHA-256", encoder.encode(stem + ":" + Date.now()));
+      const hashHex = Array.from(new Uint8Array(hashBuf)).map(b => b.toString(16).padStart(2, "0")).join("").slice(0, 10);
+      const apiAddr = `${baseUrl}/v1/${hashHex}/${encodeURIComponent(stem)}`;
+
+      document.getElementById("apiAddressOut").textContent = apiAddr;
+      document.getElementById("projectMetaOut").textContent =
+        `元ファイル: ${fileName} | ProjectID: ${hashHex} | 作成日時: ${new Date().toLocaleString("ja-JP")}`;
+    }
+
+    function saveConnectionSetup() {
+      const server = document.getElementById("apiServerSelect").value;
+      const broker = document.getElementById("brokerInput").value.trim();
+      const mt5File = document.getElementById("mt5FileInput").value.trim();
+      state.points = Math.max(0, state.points - 500);
+      render();
+
+      document.getElementById("aiCheckPromptOut").textContent =
+        `[${new Date().toISOString().slice(0, 10)}] ブローカー「${broker}」、APIサーバー「${server}」、MT5「${mt5File}」および生成AI・NFT連携の最新仕様と注意点をAIに確認してください。`;
+    }
+
+    function addRoadmapNode() {
+      const input = document.getElementById("nodeInput");
+      const val = input.value.trim();
+      if (!val) return;
+      state.nodes.push(val);
+      input.value = "";
+      render();
+    }
+
+    render();
+  </script>
+</body>
+</html>

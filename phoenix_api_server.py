@@ -206,3 +206,5 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         print("\nサーバーを停止しました。")
         server.server_close()
+
+python phoenix_api_server.py

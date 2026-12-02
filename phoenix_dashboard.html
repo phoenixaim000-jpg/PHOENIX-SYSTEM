@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PHOENIX SYSTEM APIコントロールパネル</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 20px; }
+    .container { max-width: 1000px; margin: 0 auto; display: grid; gap: 16px; }
+    .card { background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 16px; }
+    h1, h2 { margin: 0 0 10px; }
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 14px; }
+    label { display: block; font-size: 13px; color: #94a3b8; margin-top: 8px; }
+    input, select, button { width: 100%; box-sizing: border-box; margin-top: 4px; padding: 9px 10px; border-radius: 6px; border: 1px solid #475569; background: #0f172a; color: #f8fafc; }
+    button { background: #2563eb; border: none; font-weight: bold; cursor: pointer; margin-top: 12px; }
+    button:hover { background: #1d4ed8; }
+    .badge { display: inline-block; padding: 4px 10px; border-radius: 999px; background: #065f46; color: #a7f3d0; font-size: 13px; font-weight: bold; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; word-break: break-all; background: #0b1120; padding: 10px; border-radius: 6px; border: 1px solid #334155; margin-top: 8px; }
+    .proj-item { border-top: 1px solid #334155; padding-top: 10px; margin-top: 10px; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="card">
+      <h1>PHOENIX SYSTEM × APIサーバー連携パネル</h1>
+      <div>note.com「AIM PHOENIX」残高: <span class="badge" id="pointsBadge">読込中...</span> / APIエンジニアプラン: <strong>$10/月</strong></div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <h2>1. ファイル名起点 API創造PROJECT 実行</h2>
+        <label>開始ファイル名（拡張子含む）</label>
+        <input id="filenameInput" type="text" value="phoenix_fx_nft_bridge_v1.py" />
+
+        <label>APIサーバー選択（自由選択）</label>
+        <select id="apiServerSelect">
+          <option value="http://127.0.0.1:8765">ローカルAPIサーバー (http://127.0.0.1:8765)</option>
+          <option value="https://api-jp-01.phoenix-system.local">JP-01 クラウドAPIサーバー</option>
+          <option value="https://api-global.phoenix-system.local">Global エッジAPIサーバー</option>
+        </select>
+
+        <label>ブローカー名（自由入力）</label>
+        <input id="brokerNameInput" type="text" value="XMTrading" />
+
+        <label>ブローカーサーバー名</label>
+        <input id="brokerServerInput" type="text" value="XMTrading-MT5 3" />
+
+        <label>MT5パッケージファイル名（./phoenix_workspace/mt5_uploads/ 内）</label>
+        <input id="mt5FileInput" type="text" value="mt5setup.exe" />
+
+        <button onclick="executeProjectCreation()">APIアドレス発行 ＆ MT5接続ファイル自動生成 (-500pt)</button>
+        <div class="mono" id="statusBox">待機中...</div>
+      </div>
+
+      <div class="card">
+        <h2>2. 自動運営マインドマップ・ロードマップ</h2>
+        <label>新規ノード・マイルストーン追加</label>
+        <input id="roadmapInput" type="text" placeholder="例: 音楽自動生成API → NFT化 → MT5シグナル連携" />
+        <button onclick="addRoadmap()">ロードマップに追加</button>
+        <ul id="roadmapList"></ul>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>3. 生成済み API創造PROJECT 履歴（サーバー保存データ）</h2>
+      <div id="projectsContainer">読込中...</div>
+    </div>
+  </div>
+
+  <script>
+    const API_BASE = "http://127.0.0.1:8765";
+
+    async function fetchState() {
+      try {
+        const res = await fetch(`${API_BASE}/api/state`);
+        const data = await res.json();
+        document.getElementById("pointsBadge").textContent = `${data.points.toLocaleString()} pt`;
+
+        const ul = document.getElementById("roadmapList");
+        ul.innerHTML = "";
+        (data.roadmap || []).forEach(item => {
+          const li = document.createElement("li");
+          li.textContent = item;
+          ul.appendChild(li);
+        });
+
+        const container = document.getElementById("projectsContainer");
+        if (!data.projects || data.projects.length === 0) {
+          container.textContent = "まだプロジェクトは生成されていません。";
+        } else {
+          container.innerHTML = data.projects.map(p => `
+            <div class="proj-item">
+              <strong>${p.project_name} (${p.version})</strong> — <small>${p.created_at}</small>
+              <div class="mono">
+                APIアドレス: ${p.api_address}<br/>
+                ブローカー: ${p.broker_name} (${p.broker_server}) | MT5配置検知: ${p.mt5_package_exists ? "済" : "未配置"}<br/>
+                出力先: ${p.output_dir}<br/>
+                AI最新仕様確認プロンプト: ${p.ai_check_prompt}
+              </div>
+            </div>
+          `).join("");
+        }
+      } catch (err) {
+        document.getElementById("statusBox").textContent = "APIサーバー未接続: python phoenix_api_server.py を起動してください。";
+      }
+    }
+
+    async function executeProjectCreation() {
+      const payload = {
+        filename: document.getElementById("filenameInput").value.trim(),
+        api_server: document.getElementById("apiServerSelect").value,
+        broker_name: document.getElementById("brokerNameInput").value.trim(),
+        broker_server: document.getElementById("brokerServerInput").value.trim(),
+        mt5_filename: document.getElementById("mt5FileInput").value.trim(),
+        point_cost: 500
+      };
+
+      const res = await fetch(`${API_BASE}/api/projects/create`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+      const result = await res.json();
+      if (!res.ok) {
+        document.getElementById("statusBox").textContent = "エラー: " + (result.error || "失敗");
+        return;
+      }
+      document.getElementById("statusBox").textContent =
+        `生成完了！APIアドレス: ${result.project.api_address}\nMT5設定ファイル出力先: ${result.project.output_dir}\\phoenix_mt5_autoconnect.ini`;
+      fetchState();
+    }
+
+    async function addRoadmap() {
+      const input = document.getElementById("roadmapInput");
+      const node = input.value.trim();
+      if (!node) return;
+      await fetch(`${API_BASE}/api/roadmap/add`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ node })
+      });
+      input.value = "";
+      fetchState();
+    }
+
+    fetchState();
+  </script>
+</body>
+</html>

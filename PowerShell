@@ -1,0 +1,11 @@
+# 1. MQL5受信エンドポイントのテスト
+Invoke-RestMethod -Uri "http://127.0.0.1:8765/api/mql5/events" `
+  -Method POST `
+  -ContentType "application/json" `
+  -Body '{"project_id":"demo01","symbol":"XAUUSD","event_type":"signal","bid":2650.50,"ask":2650.80,"balance":100000}'
+
+# 2. NFTプロキシエンドポイントのテスト（ローカルドラフト検証）
+Invoke-RestMethod -Uri "http://127.0.0.1:8765/api/nft/proxy" `
+  -Method POST `
+  -ContentType "application/json" `
+  -Body '{"payload":{"name":"PHOENIX Genesis #001","category":"music_video_fx","points_tier":"AIM_PHOENIX_50000"}}'

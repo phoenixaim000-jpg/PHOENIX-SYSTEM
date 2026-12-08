@@ -160,3 +160,207 @@ def run_demo() -> None:
 
 if __name__ == "__main__":
     run_demo()
+# -*- coding: utf-8 -*-
+"""
+================================================================================
+PROJECT: CASH-CRYPTO-FX-EXCHANGE-INFRA-SYSTEM + NFT LAYER (1)
+FILE NAME: cash_crypto_fx_nft_system.py
+AUTHOR: 天野浩友 (Hirotomo Amano)
+VERSION: 1.1.0 (Added NFT Layer 1: Mint, Transfer, Metadata & Infra Guard)
+================================================================================
+
+【概要】
+既存の現金⇄仮想通貨両替・FXインフラシステム（`cash_crypto_fx_exchange_infra_system.py`）に、
+NFTレイヤー1（`NftPass` / `NftLayer1Manager`）を追加した統合モジュールです。
+- NFTの発行（Mint）、保有者間の移転（Transfer）、メタデータ管理
+- 両替・ポイント/COIN連携時のNFTパス付与・特典フラグ管理
+- インフラ健全性チェック（`InfrastructureHealth`）との連動による安全ガード
+
+※本コードはアプリ・デジタルアセット・インフラロジックの設計・検証用モデルであり、
+  実際の金融商品取引や暗号資産・NFT関連法規・ブロックチェーンノード運用の
+  許認可や実稼働を代替するものではありません。
+================================================================================
+"""
+
+from dataclasses import dataclass, field, asdict
+from datetime import datetime
+from typing import Dict, List, Optional
+import hashlib
+import json
+
+from cash_crypto_fx_exchange_infra_system import CashCryptoFxEngine, InfrastructureHealth
+
+
+@dataclass
+class NftTokenAsset:
+    """NFT（レイヤー1）トークンモデル"""
+    token_id: str
+    collection_name: str
+    owner: str
+    tier: str                         # 例: "STANDARD_PASS", "PROSPERITY_BADGE", "VIP_ACCESS"
+    metadata: Dict[str, object] = field(default_factory=dict)
+    minted_at: str = field(default_factory=lambda: datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+
+
+class NftLayer1Manager:
+    """
+    NFTレイヤー1管理クラス:
+    - 新規NFTの発行（Mint）
+    - 所有権の移転（Transfer）
+    - メタデータ更新・照会
+    - インフラ状態に応じた安全実行制御
+    """
+
+    def __init__(self, default_collection: str = "MOVA-ZOMBIE-NFT-L1"):
+        self.default_collection = default_collection
+        self.tokens: Dict[str, NftTokenAsset] = {}
+        self.history: List[Dict[str, object]] = []
+        self._seq: int = 0
+
+    def _generate_token_id(self, owner: str, tier: str) -> str:
+        self._seq += 1
+        raw = f"{self.default_collection}:{self._seq}:{owner}:{tier}:{datetime.now().isoformat()}"
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:10].upper()
+        return f"NFT-L1-{self._seq:04d}-{digest}"
+
+    def mint_nft(
+        self,
+        owner: str,
+        tier: str = "PROSPERITY_BADGE",
+        metadata: Optional[Dict[str, object]] = None,
+        infra_health: Optional[InfrastructureHealth] = None,
+    ) -> Dict[str, object]:
+        """インフラ健全性を確認したうえでNFTを発行"""
+        if infra_health is not None:
+            status = infra_health.evaluate_status()
+            if not status["safe_to_execute"]:
+                return {
+                    "status": "HOLD_INFRA_GUARD",
+                    "action": "MINT_NFT",
+                    "infra": status,
+                }
+
+        token_id = self._generate_token_id(owner=owner, tier=tier)
+        asset = NftTokenAsset(
+            token_id=token_id,
+            collection_name=self.default_collection,
+            owner=owner,
+            tier=tier,
+            metadata=metadata or {"description": "1. NFTレイヤー1 発行アセット"},
+        )
+        self.tokens[token_id] = asset
+        event = {
+            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "action": "MINT_NFT",
+            "token_id": token_id,
+            "owner": owner,
+            "tier": tier,
+        }
+        self.history.append(event)
+        return {"status": "SIMULATED_MINTED", "asset": asdict(asset)}
+
+    def transfer_nft(
+        self,
+        token_id: str,
+        from_owner: str,
+        to_owner: str,
+        infra_health: Optional[InfrastructureHealth] = None,
+    ) -> Dict[str, object]:
+        """保有者を確認してNFTを移転"""
+        if infra_health is not None:
+            status = infra_health.evaluate_status()
+            if not status["safe_to_execute"]:
+                return {
+                    "status": "HOLD_INFRA_GUARD",
+                    "action": "TRANSFER_NFT",
+                    "token_id": token_id,
+                    "infra": status,
+                }
+
+        asset = self.tokens.get(token_id)
+        if asset is None:
+            return {"status": "ERROR", "reason": f"NFTが見つかりません: {token_id}"}
+        if asset.owner != from_owner:
+            return {"status": "ERROR", "reason": "現在の保有者と送信元が一致しません"}
+        if not to_owner.strip():
+            return {"status": "ERROR", "reason": "移転先オーナーを指定してください"}
+
+        asset.owner = to_owner
+        event = {
+            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "action": "TRANSFER_NFT",
+            "token_id": token_id,
+            "from": from_owner,
+            "to": to_owner,
+        }
+        self.history.append(event)
+        return {"status": "SIMULATED_TRANSFERRED", "asset": asdict(asset)}
+
+    def update_metadata(self, token_id: str, extra_metadata: Dict[str, object]) -> Dict[str, object]:
+        """NFTメタデータを更新"""
+        asset = self.tokens.get(token_id)
+        if asset is None:
+            return {"status": "ERROR", "reason": f"NFTが見つかりません: {token_id}"}
+        asset.metadata.update(extra_metadata)
+        event = {
+            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "action": "UPDATE_METADATA",
+            "token_id": token_id,
+            "updated_keys": list(extra_metadata.keys()),
+        }
+        self.history.append(event)
+        return {"status": "SIMULATED_METADATA_UPDATED", "asset": asdict(asset)}
+
+    def list_by_owner(self, owner: str) -> List[Dict[str, object]]:
+        return [asdict(t) for t in self.tokens.values() if t.owner == owner]
+
+
+def run_nft_layer1_demo() -> None:
+    fx_engine = CashCryptoFxEngine(
+        jpy_per_usd=152.50,
+        btc_jpy_mid=14800000.0,
+        spread_bps=15.0,
+        slippage_buffer_bps=5.0,
+        infra=InfrastructureHealth(
+            price_feed_latency_ms=25.0,
+            order_queue_depth=2,
+            rate_age_seconds=0.5,
+            failover_ready=True,
+        ),
+    )
+    nft_mgr = NftLayer1Manager(default_collection="MOVA-ZOMBIE-NFT-L1")
+
+    # 1. 現金→仮想通貨両替の実行と連動NFT(1)の発行
+    fx_result = fx_engine.exchange_cash_to_crypto(152500.0)
+    mint_result = nft_mgr.mint_nft(
+        owner="USER_ALPHA",
+        tier="PROSPERITY_BADGE",
+        metadata={
+            "source_tx_direction": fx_result.get("direction"),
+            "fx_usd_equivalent": fx_result.get("fx_usd_equivalent"),
+            "layer": 1,
+        },
+        infra_health=fx_engine.infra,
+    )
+    token_id = mint_result["asset"]["token_id"]
+
+    # 2. メタデータ更新と所有権移転
+    meta_result = nft_mgr.update_metadata(token_id, {"perk": "L1_ACCESS_ACTIVE", "edition": "1"})
+    transfer_result = nft_mgr.transfer_nft(
+        token_id=token_id,
+        from_owner="USER_ALPHA",
+        to_owner="USER_BETA",
+        infra_health=fx_engine.infra,
+    )
+
+    print(json.dumps({
+        "fx_exchange": fx_result,
+        "nft_1_mint": mint_result,
+        "nft_1_metadata_update": meta_result,
+        "nft_1_transfer": transfer_result,
+        "user_beta_nfts": nft_mgr.list_by_owner("USER_BETA"),
+    }, indent=2, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    run_nft_layer1_demo()

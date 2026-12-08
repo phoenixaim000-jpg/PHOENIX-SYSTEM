@@ -1,0 +1,338 @@
+//+------------------------------------------------------------------+
+//|                                   PHOENIX_FX_EA_MultiBest.mq5    |
+//|                                  Copyright 2026, Phoenix System  |
+//+------------------------------------------------------------------+
+#property copyright "Phoenix System"
+#property version   "2.00"
+#property strict
+
+#include <Trade\Trade.mqh>
+CTrade trade;
+
+//--- 入力パラメータ
+input group "=== 監視ペア・基本設定 ==="
+input string   TargetSymbols      = "XAUUSD,BTCUSD,USDJPY,EURUSD"; // 比較対象ペア(カンマ区切り)
+input ulong    MagicNumber        = 20260999;     // マジックナンバー
+input double   RiskPercent        = 1.0;          // 1トレードあたりの許容リスク(%)
+input double   FixedLot           = 0.01;         // 固定ロット(RiskPercent=0の場合)
+input double   MaxSpreadATRRatio  = 0.15;         // 許容最大スプレッド(ATRに対する比率: 0.15=15%)
+
+input group "=== テクニカル・ATR自動調整設定 ==="
+input int      FastMAPeriod       = 20;           // 短期EMA期間
+input int      SlowMAPeriod       = 100;          // 長期EMA期間
+input int      RSIPeriod          = 14;           // RSI期間
+input double   RSIOverbought      = 70.0;         // RSI買われすぎ水準
+input double   RSIOversold        = 30.0;         // RSI売られすぎ水準
+input int      ATRPeriod          = 14;           // ボラティリティ計測ATR期間
+input double   SL_ATR_Multiplier  = 1.5;          // 損切り幅 = ATR × 倍率
+input double   TP_ATR_Multiplier  = 3.0;          // 利確幅 = ATR × 倍率
+input double   Trail_ATR_Mult     = 1.2;          // トレーリング幅 = ATR × 倍率
+
+input group "=== 資金防衛セーフティ ==="
+input double   MaxDrawdownPercent = 15.0;         // 緊急停止ドローダウン率(%)
+
+//--- グローバル変数
+string symbolList[];
+int    symbolCount = 0;
+double initialBalance;
+
+//+------------------------------------------------------------------+
+//| 初期化関数                                                         |
+//+------------------------------------------------------------------+
+int OnInit()
+{
+   trade.SetExpertMagicNumber(MagicNumber);
+   initialBalance = AccountInfoDouble(ACCOUNT_BALANCE);
+
+   // カンマ区切りの銘柄リストを配列に分割
+   symbolCount = StringSplit(TargetSymbols, ',', symbolList);
+   if(symbolCount <= 0)
+   {
+      Print("監視ペアが指定されていません。");
+      return(INIT_FAILED);
+   }
+
+   for(int i = 0; i < symbolCount; i++)
+   {
+      StringTrimLeft(symbolList[i]);
+      StringTrimRight(symbolList[i]);
+      if(!SymbolSelect(symbolList[i], true))
+      {
+         Print("警告: 銘柄 ", symbolList[i], " が気配値表示に見つかりません。ブローカーの表記を確認してください。");
+      }
+   }
+
+   Print("PHOENIX FX EA (マルチペア最適選択版) 起動完了。監視ペア数: ", symbolCount);
+   return(INIT_SUCCEEDED);
+}
+
+//+------------------------------------------------------------------+
+//| メインティック処理                                                 |
+//+------------------------------------------------------------------+
+void OnTick()
+{
+   // 1. 緊急ドローダウン防衛チェック
+   double equity = AccountInfoDouble(ACCOUNT_EQUITY);
+   double drawdown = ((initialBalance - equity) / initialBalance) * 100.0;
+   if(drawdown >= MaxDrawdownPercent)
+   {
+      CloseAllPositions();
+      Print("【緊急停止】最大ドローダウン(", MaxDrawdownPercent, "%)に到達したため全決済・停止しました。");
+      ExpertRemove();
+      return;
+   }
+
+   // 2. 保有ポジションのATR連動トレーリングストップ管理
+   ManageAllTrailingStops();
+
+   // 3. 新規バー確定時のみ全ペア比較・エントリー判定
+   static datetime lastBarTime = 0;
+   datetime currentBarTime = iTime(_Symbol, _Period, 0);
+   if(lastBarTime == currentBarTime) return;
+   lastBarTime = currentBarTime;
+
+   // 既にいずれかのペアでポジション保有中なら新規エントリーしない（1番良いペアに集中）
+   if(CountAllMyPositions() > 0) return;
+
+   // 4. 全ペアをスキャンして「今一番利幅と優位性があるペア」を選出
+   string bestSymbol = "";
+   double bestScore  = -1.0;
+   int    bestSignal = 0; // 1 = BUY, -1 = SELL
+   double bestATR    = 0.0;
+
+   for(int i = 0; i < symbolCount; i++)
+   {
+      string sym = symbolList[i];
+      double score = 0.0;
+      int signal = 0;
+      double atrVal = 0.0;
+
+      if(EvaluateSymbol(sym, score, signal, atrVal))
+      {
+         if(signal != 0 && score > bestScore)
+         {
+            bestScore  = score;
+            bestSymbol = sym;
+            bestSignal = signal;
+            bestATR    = atrVal;
+         }
+      }
+   }
+
+   // 5. 最もスコアが高かった1ペアで自動発注
+   if(bestSymbol != "" && bestSignal != 0 && bestATR > 0)
+   {
+      ExecuteBestTrade(bestSymbol, bestSignal, bestATR, bestScore);
+   }
+}
+
+//+------------------------------------------------------------------+
+//| 各銘柄の利幅スコア(ATR比率)とエントリーシグナルを評価                |
+//+------------------------------------------------------------------+
+bool EvaluateSymbol(string sym, double &outScore, int &outSignal, double &outATR)
+{
+   outScore  = 0.0;
+   outSignal = 0;
+   outATR    = 0.0;
+
+   int hFast = iMA(sym, _Period, FastMAPeriod, 0, MODE_EMA, PRICE_CLOSE);
+   int hSlow = iMA(sym, _Period, SlowMAPeriod, 0, MODE_EMA, PRICE_CLOSE);
+   int hRSI  = iRSI(sym, _Period, RSIPeriod, PRICE_CLOSE);
+   int hATR  = iATR(sym, _Period, ATRPeriod);
+
+   if(hFast == INVALID_HANDLE || hSlow == INVALID_HANDLE || hRSI == INVALID_HANDLE || hATR == INVALID_HANDLE)
+      return false;
+
+   double fast[], slow[], rsi[], atr[];
+   ArraySetAsSeries(fast, true);
+   ArraySetAsSeries(slow, true);
+   ArraySetAsSeries(rsi, true);
+   ArraySetAsSeries(atr, true);
+
+   bool ok = (CopyBuffer(hFast, 0, 1, 2, fast) >= 2 &&
+              CopyBuffer(hSlow, 0, 1, 2, slow) >= 2 &&
+              CopyBuffer(hRSI,  0, 1, 2, rsi)  >= 2 &&
+              CopyBuffer(hATR,  0, 1, 1, atr)  >= 1);
+
+   IndicatorRelease(hFast);
+   IndicatorRelease(hSlow);
+   IndicatorRelease(hRSI);
+   IndicatorRelease(hATR);
+
+   if(!ok || atr[0] <= 0) return false;
+
+   double bid   = SymbolInfoDouble(sym, SYMBOL_BID);
+   double ask   = SymbolInfoDouble(sym, SYMBOL_ASK);
+   double point = SymbolInfoDouble(sym, SYMBOL_POINT);
+   long   spreadPts = SymbolInfoInteger(sym, SYMBOL_SPREAD);
+
+   if(bid <= 0 || point <= 0) return false;
+
+   // スプレッドがATRに対して広すぎる場合は除外（コスト負け防止）
+   double spreadPrice = spreadPts * point;
+   if(spreadPrice > atr[0] * MaxSpreadATRRatio) return false;
+
+   // 利幅期待スコア = (ATR / 現在価格) * 100 （実質ボラティリティ率%）
+   double atrPercent = (atr[0] / bid) * 100.0;
+   // トレンドの勢い（EMA乖離率）を加味
+   double trendStrength = MathAbs(fast[0] - slow[0]) / atr[0];
+   outScore = atrPercent * (1.0 + MathMin(trendStrength, 2.0) * 0.2);
+   outATR   = atr[0];
+
+   // ロング条件
+   if(fast[0] > slow[0] && rsi[1] <= RSIOversold && rsi[0] > RSIOversold)
+      outSignal = 1;
+   // ショート条件
+   else if(fast[0] < slow[0] && rsi[1] >= RSIOverbought && rsi[0] < RSIOverbought)
+      outSignal = -1;
+
+   return true;
+}
+
+//+------------------------------------------------------------------+
+//| 選ばれた最適ペアでATR基準のSL/TP・ロットを計算して発注              |
+//+------------------------------------------------------------------+
+void ExecuteBestTrade(string sym, int signal, double atr, double score)
+{
+   int digits   = (int)SymbolInfoInteger(sym, SYMBOL_DIGITS);
+   double point = SymbolInfoDouble(sym, SYMBOL_POINT);
+   double slDist = atr * SL_ATR_Multiplier;
+   double tpDist = atr * TP_ATR_Multiplier;
+
+   int slPoints = (int)MathRound(slDist / point);
+   double lot   = CalculateSymbolLot(sym, slPoints);
+
+   if(signal == 1)
+   {
+      double ask = SymbolInfoDouble(sym, SYMBOL_ASK);
+      double sl  = NormalizeDouble(ask - slDist, digits);
+      double tp  = NormalizeDouble(ask + tpDist, digits);
+      if(trade.Buy(lot, sym, ask, sl, tp, "PHOENIX_BEST_BUY"))
+         Print("【最適ペア自動選択】BUY: ", sym, " | 利幅スコア: ", DoubleToString(score, 3), " | Lot: ", lot);
+   }
+   else if(signal == -1)
+   {
+      double bid = SymbolInfoDouble(sym, SYMBOL_BID);
+      double sl  = NormalizeDouble(bid + slDist, digits);
+      double tp  = NormalizeDouble(bid - tpDist, digits);
+      if(trade.Sell(lot, sym, bid, sl, tp, "PHOENIX_BEST_SELL"))
+         Print("【最適ペア自動選択】SELL: ", sym, " | 利幅スコア: ", DoubleToString(score, 3), " | Lot: ", lot);
+   }
+}
+
+//+------------------------------------------------------------------+
+//| 銘柄ごとの自動ロット計算                                           |
+//+------------------------------------------------------------------+
+double CalculateSymbolLot(string sym, int slPoints)
+{
+   if(RiskPercent <= 0 || slPoints <= 0) return FixedLot;
+
+   double balance   = AccountInfoDouble(ACCOUNT_BALANCE);
+   double riskMoney = balance * (RiskPercent / 100.0);
+   double tickValue = SymbolInfoDouble(sym, SYMBOL_TRADE_TICK_VALUE);
+   double tickSize  = SymbolInfoDouble(sym, SYMBOL_TRADE_TICK_SIZE);
+   double point     = SymbolInfoDouble(sym, SYMBOL_POINT);
+
+   if(tickValue <= 0 || tickSize <= 0) return FixedLot;
+
+   double lossPerLot = slPoints * point * (tickValue / tickSize);
+   if(lossPerLot <= 0) return FixedLot;
+
+   double lot = riskMoney / lossPerLot;
+   double minLot  = SymbolInfoDouble(sym, SYMBOL_VOLUME_MIN);
+   double maxLot  = SymbolInfoDouble(sym, SYMBOL_VOLUME_MAX);
+   double lotStep = SymbolInfoDouble(sym, SYMBOL_VOLUME_STEP);
+
+   lot = MathFloor(lot / lotStep) * lotStep;
+   if(lot < minLot) lot = minLot;
+   if(lot > maxLot) lot = maxLot;
+
+   return NormalizeDouble(lot, 2);
+}
+
+//+------------------------------------------------------------------+
+//| 全保有ポジションのATRトレーリングストップ管理                       |
+//+------------------------------------------------------------------+
+void ManageAllTrailingStops()
+{
+   if(Trail_ATR_Mult <= 0) return;
+
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong ticket = PositionGetTicket(i);
+      if(PositionSelectByTicket(ticket))
+      {
+         if(PositionGetInteger(POSITION_MAGIC) == MagicNumber)
+         {
+            string sym = PositionGetString(POSITION_SYMBOL);
+            int hATR = iATR(sym, _Period, ATRPeriod);
+            if(hATR == INVALID_HANDLE) continue;
+
+            double atr[];
+            ArraySetAsSeries(atr, true);
+            if(CopyBuffer(hATR, 0, 1, 1, atr) < 1)
+            {
+               IndicatorRelease(hATR);
+               continue;
+            }
+            IndicatorRelease(hATR);
+
+            double trailDist = atr[0] * Trail_ATR_Mult;
+            int digits = (int)SymbolInfoInteger(sym, SYMBOL_DIGITS);
+            long type = PositionGetInteger(POSITION_TYPE);
+            double openPrice = PositionGetDouble(POSITION_PRICE_OPEN);
+            double currentSL = PositionGetDouble(POSITION_SL);
+            double currentTP = PositionGetDouble(POSITION_TP);
+
+            if(type == POSITION_TYPE_BUY)
+            {
+               double bid = SymbolInfoDouble(sym, SYMBOL_BID);
+               double newSL = NormalizeDouble(bid - trailDist, digits);
+               if(bid - openPrice > trailDist && newSL > currentSL)
+                  trade.PositionModify(ticket, newSL, currentTP);
+            }
+            else if(type == POSITION_TYPE_SELL)
+            {
+               double ask = SymbolInfoDouble(sym, SYMBOL_ASK);
+               double newSL = NormalizeDouble(ask + trailDist, digits);
+               if(openPrice - ask > trailDist && (currentSL == 0 || newSL < currentSL))
+                  trade.PositionModify(ticket, newSL, currentTP);
+            }
+         }
+      }
+   }
+}
+
+//+------------------------------------------------------------------+
+//| 自EAの全保有ポジション数をカウント                                 |
+//+------------------------------------------------------------------+
+int CountAllMyPositions()
+{
+   int count = 0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong ticket = PositionGetTicket(i);
+      if(PositionSelectByTicket(ticket))
+      {
+         if(PositionGetInteger(POSITION_MAGIC) == MagicNumber)
+            count++;
+      }
+   }
+   return count;
+}
+
+//+------------------------------------------------------------------+
+//| 全ポジション強制決済                                               |
+//+------------------------------------------------------------------+
+void CloseAllPositions()
+{
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong ticket = PositionGetTicket(i);
+      if(PositionSelectByTicket(ticket))
+      {
+         if(PositionGetInteger(POSITION_MAGIC) == MagicNumber)
+            trade.PositionClose(ticket);
+      }
+   }
+}

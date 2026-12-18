@@ -1,0 +1,124 @@
+import hashlib
+import random
+import time
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Optional
+import urllib.request
+import urllib.error
+import json
+
+
+@dataclass
+class MarketSignal:
+    allow_entries: bool
+    regime: str
+    risk_multiplier: float
+    timestamp_unix: int
+
+
+class MarketFeedClient:
+    def __init__(
+        self,
+        url: str,
+        account_id: int,
+        max_jitter_sec: int = 30,
+        max_data_age_sec: int = 5400,
+        timeout_sec: float = 5.0,
+        bearer_token: Optional[str] = None,
+    ) -> None:
+        self.url = url
+        self.account_id = account_id
+        self.max_jitter_sec = max_jitter_sec
+        self.max_data_age_sec = max_data_age_sec
+        self.timeout_sec = timeout_sec
+        self.bearer_token = bearer_token
+
+        self.current_bar_ts: Optional[int] = None
+        self.fetch_due_mono: float = 0.0
+        self.fetched_this_bar: bool = False
+        self.latest_signal = MarketSignal(False, "INIT", 0.0, 0)
+
+    @staticmethod
+    def current_h1_bar_unix() -> int:
+        now = int(time.time())
+        return now - (now % 3600)
+
+    def _compute_jitter_sec(self, bar_ts: int) -> int:
+        if self.max_jitter_sec <= 0:
+            return 0
+        digest = hashlib.sha256(f"{self.account_id}:{bar_ts}".encode()).digest()
+        rng = random.Random(int.from_bytes(digest[:8], "big"))
+        return rng.randint(0, self.max_jitter_sec)
+
+    def _fetch_once(self) -> Optional[MarketSignal]:
+        headers = {"Accept": "application/json"}
+        if self.bearer_token:
+            headers["Authorization"] = f"Bearer {self.bearer_token}"
+
+        req = urllib.request.Request(self.url, headers=headers, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
+                if resp.status != 200:
+                    return None
+                raw = resp.read().decode("utf-8")
+        except (urllib.error.URLError, TimeoutError, ValueError):
+            return None
+
+        try:
+            data = json.loads(raw)
+            ts = int(data["timestamp_unix"])
+            regime = str(data["regime"])
+            risk_mult = max(0.0, min(1.0, float(data["risk_multiplier"])))
+            allow = bool(data["allow_entries"])
+        except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+            return None
+
+        age_sec = int(time.time()) - ts
+        if age_sec < -60 or age_sec > self.max_data_age_sec:
+            return None
+
+        return MarketSignal(
+            allow_entries=allow and risk_mult > 0.0,
+            regime=regime,
+            risk_multiplier=risk_mult if allow else 0.0,
+            timestamp_unix=ts,
+        )
+
+    def poll(self) -> MarketSignal:
+        bar_ts = self.current_h1_bar_unix()
+        now_mono = time.monotonic()
+
+        if bar_ts != self.current_bar_ts:
+            self.current_bar_ts = bar_ts
+            self.fetched_this_bar = False
+            jitter = self._compute_jitter_sec(bar_ts)
+            self.fetch_due_mono = now_mono + jitter
+            print(f"[H1] bar={datetime.fromtimestamp(bar_ts, tz=timezone.utc).isoformat()} jitter={jitter}s")
+
+        if not self.fetched_this_bar and now_mono >= self.fetch_due_mono:
+            self.fetched_this_bar = True
+            signal: Optional[MarketSignal] = None
+            # 短いリトライ（最大2回・バックオフ）
+            for attempt in range(3):
+                signal = self._fetch_once()
+                if signal is not None:
+                    break
+                time.sleep(0.5 * (2 ** attempt))
+
+            if signal is None:
+                # 通信エラー・不正JSON・鮮度切れ → 新規エントリー停止へフォールバック
+                self.latest_signal = MarketSignal(False, "FAILSAFE", 0.0, self.latest_signal.timestamp_unix)
+                print("[FAIL-SAFE] 取得失敗のため新規エントリーを停止")
+            else:
+                self.latest_signal = signal
+                print(f"[OK] regime={signal.regime} risk={signal.risk_multiplier} allow={signal.allow_entries}")
+
+        # 既存シグナルの鮮度も常時チェック
+        if self.latest_signal.allow_entries:
+            age_sec = int(time.time()) - self.latest_signal.timestamp_unix
+            if age_sec > self.max_data_age_sec:
+                self.latest_signal = MarketSignal(False, "STALE", 0.0, self.latest_signal.timestamp_unix)
+                print("[FAIL-SAFE] キャッシュ期限切れのため新規エントリーを停止")
+
+        return self.latest_signal

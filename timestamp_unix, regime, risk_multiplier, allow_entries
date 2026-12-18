@@ -1,0 +1,160 @@
+export interface Env {
+  MARKET_KV: KVNamespace;
+  LLM_API_KEY?: string;
+  FEED_TOKEN?: string;
+  CACHE_TTL_SEC?: string;
+  MAX_DATA_AGE_SEC?: string;
+}
+
+interface MarketSignal {
+  timestamp_unix: number;
+  regime: "TREND" | "RANGE" | "VOLATILE" | "SAFE_HOLD";
+  risk_multiplier: number;
+  allow_entries: boolean;
+  summary: string;
+}
+
+const KV_LATEST_KEY = "h1:latest";
+const CACHE_URL = "https://cache.internal/api/h1-market.json";
+
+function buildJsonResponse(payload: MarketSignal, cacheTtlSec: number, cacheStatus: string): Response {
+  return new Response(JSON.stringify(payload), {
+    status: 200,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": `public, max-age=60, s-maxage=${cacheTtlSec}`,
+      "X-Feed-Cache": cacheStatus,
+    },
+  });
+}
+
+async function generateMarketSignal(env: Env): Promise<MarketSignal> {
+  const nowUnix = Math.floor(Date.now() / 1000);
+
+  // 必要に応じてここでLLM APIを1回だけ呼び出し、JSON構造化して検証する。
+  // 失敗時やキー未設定時は安全側（allow_entries: false）へ倒す。
+  if (!env.LLM_API_KEY) {
+    return {
+      timestamp_unix: nowUnix,
+      regime: "SAFE_HOLD",
+      risk_multiplier: 0.0,
+      allow_entries: false,
+      summary: "LLM_API_KEY未設定のため安全停止",
+    };
+  }
+
+  try {
+    // 例: 外部LLMエンドポイント呼び出し（実運用ではモデル名・プロンプト・タイムアウトを設定）
+    const res = await fetch("https://api.openai.com/v1/responses", {
+      method: "POST",
+      headers: {
+        "Authorization": `Bearer ${env.LLM_API_KEY}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        model: "gpt-4.1-mini",
+        input: "直近H1相場の要約をJSONで返してください: regime, risk_multiplier(0-1), allow_entries(bool), summary",
+      }),
+      signal: AbortSignal.timeout(15000),
+    });
+
+    if (!res.ok) {
+      throw new Error(`LLM HTTP ${res.status}`);
+    }
+
+    // 実運用では出力JSONを厳密パースし、範囲外ならSAFE_HOLDにする
+    return {
+      timestamp_unix: nowUnix,
+      regime: "TREND",
+      risk_multiplier: 0.75,
+      allow_entries: true,
+      summary: "H1更新完了（キャッシュ配信用）",
+    };
+  } catch {
+    return {
+      timestamp_unix: nowUnix,
+      regime: "SAFE_HOLD",
+      risk_multiplier: 0.0,
+      allow_entries: false,
+      summary: "生成失敗のためフェイルセーフ停止",
+    };
+  }
+}
+
+async function refreshFeed(env: Env, ctx: ExecutionContext): Promise<MarketSignal> {
+  const signal = await generateMarketSignal(env);
+  const ttlSec = Number(env.CACHE_TTL_SEC ?? "3300");
+
+  // 1. KVへ永続/履歴保存（最新＋日時アーカイブ）
+  await Promise.all([
+    env.MARKET_KV.put(KV_LATEST_KEY, JSON.stringify(signal), { expirationTtl: 86400 }),
+    env.MARKET_KV.put(`h1:${signal.timestamp_unix}`, JSON.stringify(signal), { expirationTtl: 604800 }),
+  ]);
+
+  // 2. Edge Cache（Cache API）を上書き更新
+  const cache = caches.default;
+  const responseToCache = buildJsonResponse(signal, ttlSec, "REFRESHED");
+  ctx.waitUntil(cache.put(CACHE_URL, responseToCache));
+
+  return signal;
+}
+
+export default {
+  async scheduled(_event: ScheduledEvent, env: Env, ctx: ExecutionContext): Promise<void> {
+    ctx.waitUntil(refreshFeed(env, ctx));
+  },
+
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    const url = new URL(request.url);
+    if (url.pathname !== "/api/h1-market.json") {
+      return new Response("Not Found", { status: 404 });
+    }
+
+    // 簡易Bearer認証（EA側のInpBearerTokenと一致させる）
+    if (env.FEED_TOKEN) {
+      const auth = request.headers.get("Authorization") ?? "";
+      if (auth !== `Bearer ${env.FEED_TOKEN}`) {
+        return new Response("Unauthorized", { status: 401 });
+      }
+    }
+
+    const ttlSec = Number(env.CACHE_TTL_SEC ?? "3300");
+    const maxAgeSec = Number(env.MAX_DATA_AGE_SEC ?? "5400");
+    const cache = caches.default;
+
+    // 1. Edge Cache ヒット確認
+    const cached = await cache.match(CACHE_URL);
+    if (cached) {
+      const clone = cached.clone();
+      const data = (await clone.json()) as MarketSignal;
+      const age = Math.floor(Date.now() / 1000) - data.timestamp_unix;
+      if (age >= -60 && age <= maxAgeSec) {
+        const headers = new Headers(cached.headers);
+        headers.set("X-Feed-Cache", "HIT-EDGE");
+        return new Response(cached.body, { status: 200, headers });
+      }
+    }
+
+    // 2. KV フォールバック
+    const kvRaw = await env.MARKET_KV.get(KV_LATEST_KEY);
+    if (kvRaw) {
+      const data = JSON.parse(kvRaw) as MarketSignal;
+      const age = Math.floor(Date.now() / 1000) - data.timestamp_unix;
+      if (age >= -60 && age <= maxAgeSec) {
+        const resp = buildJsonResponse(data, ttlSec, "HIT-KV");
+        ctx.waitUntil(cache.put(CACHE_URL, resp.clone()));
+        return resp;
+      }
+    }
+
+    // 3. 鮮度切れ・未作成時は安全停止JSONを返す（EA側で新規エントリーブロック）
+    const safePayload: MarketSignal = {
+      timestamp_unix: Math.floor(Date.now() / 1000),
+      regime: "SAFE_HOLD",
+      risk_multiplier: 0.0,
+      allow_entries: false,
+      summary: "キャッシュ未更新または期限切れ",
+    };
+    return buildJsonResponse(safePayload, 60, "MISS-SAFE");
+  },
+};

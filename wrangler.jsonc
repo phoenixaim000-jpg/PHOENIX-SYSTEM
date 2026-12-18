@@ -1,0 +1,21 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "phoenix-fx-market-feed",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "triggers": {
+    // 毎時01分（UTC）に実行：1時間足確定・集計反映のタイミングを少しずらす
+    "crons": ["1 * * * *"]
+  },
+  "kv_namespaces": [
+    {
+      "binding": "MARKET_KV",
+      "id": "<YOUR_KV_NAMESPACE_ID>"
+    }
+  ],
+  "vars": {
+    "CACHE_TTL_SEC": "3300",
+    "MAX_DATA_AGE_SEC": "5400"
+  }
+  // シークレットは `wrangler secret put LLM_API_KEY` / `FEED_TOKEN` で登録
+}

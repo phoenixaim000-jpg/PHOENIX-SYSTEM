@@ -1,0 +1,114 @@
+import hashlib
+import hmac
+import json
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from typing import Optional
+
+ALLOWED_REGIMES = {"TREND", "RANGE", "VOLATILE", "SAFE_HOLD"}
+
+
+@dataclass
+class VerifiedSignal:
+    allow_entries: bool
+    regime: str
+    risk_multiplier: float
+    timestamp_unix: int
+    summary: str
+
+
+def verify_and_parse_signal(
+    raw_body: bytes,
+    sig_ts_header: Optional[str],
+    sig_hex_header: Optional[str],
+    signing_secret: str,
+    max_data_age_sec: int = 5400,
+    max_sig_skew_sec: int = 300,
+) -> Optional[VerifiedSignal]:
+    if not sig_ts_header or not sig_hex_header:
+        return None
+
+    try:
+        sig_ts = int(sig_ts_header)
+    except ValueError:
+        return None
+
+    now = int(time.time())
+    # 1. リプレイ耐性（署名時刻のズレ確認）
+    if abs(now - sig_ts) > max_sig_skew_sec:
+        return None
+
+    # 2. HMAC-SHA256 照合（定時間比較）
+    message = f"{sig_ts_header}.".encode("utf-8") + raw_body
+    expected_hex = hmac.new(
+        signing_secret.encode("utf-8"),
+        message,
+        hashlib.sha256,
+    ).hexdigest()
+    if not hmac.compare_digest(expected_hex, sig_hex_header.strip().lower()):
+        return None
+
+    # 3. JSONパース & Zod相当の厳密型チェック
+    try:
+        payload = json.loads(raw_body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+
+    if not isinstance(payload, dict):
+        return None
+
+    ts = payload.get("timestamp_unix")
+    regime = payload.get("regime")
+    risk_mult = payload.get("risk_multiplier")
+    allow = payload.get("allow_entries")
+    summary = payload.get("summary")
+
+    # Pythonでは bool が int のサブクラスなので明示除外
+    if type(ts) is not int or ts <= 0:
+        return None
+    if not isinstance(regime, str) or regime not in ALLOWED_REGIMES:
+        return None
+    if type(risk_mult) not in (int, float) or not (0.0 <= float(risk_mult) <= 1.0):
+        return None
+    if type(allow) is not bool:
+        return None
+    if not isinstance(summary, str) or not (1 <= len(summary) <= 240):
+        return None
+
+    # 4. データ鮮度チェック
+    age = now - ts
+    if age < -60 or age > max_data_age_sec:
+        return None
+
+    effective_allow = allow and float(risk_mult) > 0.0
+    return VerifiedSignal(
+        allow_entries=effective_allow,
+        regime=regime if effective_allow else "SAFE_HOLD",
+        risk_multiplier=float(risk_mult) if effective_allow else 0.0,
+        timestamp_unix=ts,
+        summary=summary,
+    )
+
+
+def fetch_verified_signal(url: str, signing_secret: str, bearer_token: str = "") -> VerifiedSignal:
+    headers = {"Accept": "application/json"}
+    if bearer_token:
+        headers["Authorization"] = f"Bearer {bearer_token}"
+
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=5.0) as resp:
+            if resp.status != 200:
+                raise RuntimeError(f"HTTP {resp.status}")
+            raw_body = resp.read()
+            sig_ts = resp.headers.get("X-Signature-Timestamp")
+            sig_hex = resp.headers.get("X-Signature-HMAC-SHA256")
+    except (urllib.error.URLError, TimeoutError, RuntimeError):
+        return VerifiedSignal(False, "FAILSAFE", 0.0, 0, "通信失敗")
+
+    verified = verify_and_parse_signal(raw_body, sig_ts, sig_hex, signing_secret)
+    if verified is None:
+        return VerifiedSignal(False, "TAMPER_OR_INVALID", 0.0, 0, "署名またはスキーマ検証失敗")
+    return verified

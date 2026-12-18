@@ -1,0 +1,32 @@
+void UpdateAtrTrailingStop(double atr)
+{
+   CleanupClosedPartialGlobals();
+   if(!InpEnableTrailing) return;
+
+   // ...（中略）...
+
+      // 1. トレーリング開始時に建玉の50%を部分利確（再起動後も1回のみ）
+      if(InpEnablePartialTP && !IsPartialDonePersisted(ticket))
+      {
+         double close_vol = FloorToVolumeStep(cur_vol * ratio);
+         double remain_vol = NormalizeDouble(cur_vol - close_vol, 2);
+
+         if(close_vol >= min_lot && remain_vol >= min_lot)
+         {
+            if(trade.PositionClosePartial(ticket, close_vol))
+            {
+               MarkPartialDonePersisted(ticket);
+               PrintFormat("[PARTIAL TP GV] ticket=%I64u closed=%.2f remain=%.2f", ticket, close_vol, remain_vol);
+               if(!PositionSelectByTicket(ticket)) continue;
+               cur_sl = PositionGetDouble(POSITION_SL);
+               cur_tp = PositionGetDouble(POSITION_TP);
+            }
+         }
+         else
+         {
+            MarkPartialDonePersisted(ticket);
+         }
+      }
+
+   // ...（後略：残りポジションのATRトレーリング）...
+}

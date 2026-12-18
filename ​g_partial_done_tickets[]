@@ -1,0 +1,46 @@
+string MakePartialGvName(ulong ticket)
+{
+   return StringFormat("PHOENIX_PT_%I64u_%s_%I64u", InpMagicNumber, _Symbol, ticket);
+}
+
+string MakePartialGvPrefix()
+{
+   return StringFormat("PHOENIX_PT_%I64u_%s_", InpMagicNumber, _Symbol);
+}
+
+bool IsPartialDonePersisted(ulong ticket)
+{
+   return GlobalVariableCheck(MakePartialGvName(ticket));
+}
+
+void MarkPartialDonePersisted(ulong ticket)
+{
+   string name = MakePartialGvName(ticket);
+   GlobalVariableSet(name, (double)TimeCurrent());
+}
+
+void CleanupClosedPartialGlobals()
+{
+   string prefix = MakePartialGvPrefix();
+   int prefix_len = StringLen(prefix);
+   int total = GlobalVariablesTotal();
+
+   for(int i = total - 1; i >= 0; i--)
+   {
+      string name = GlobalVariableName(i);
+      if(StringFind(name, prefix) != 0) continue;
+
+      string ticket_str = StringSubstr(name, prefix_len);
+      ulong ticket = (ulong)StringToInteger(ticket_str);
+
+      if(ticket == 0 || !PositionSelectByTicket(ticket))
+      {
+         GlobalVariableDel(name);
+      }
+      else
+      {
+         // 生存中チケットはタイムスタンプを更新して自動失効を防止
+         GlobalVariableSet(name, (double)TimeCurrent());
+      }
+   }
+}

@@ -1,0 +1,72 @@
+string MakePartialGvNameById(ulong pos_id)
+{
+   return StringFormat("PHOENIX_PT_%I64u_%s_%I64u", InpMagicNumber, _Symbol, pos_id);
+}
+
+string MakePartialGvPrefix()
+{
+   return StringFormat("PHOENIX_PT_%I64u_%s_", InpMagicNumber, _Symbol);
+}
+
+bool IsPartialDoneById(ulong pos_id)
+{
+   if(pos_id == 0) return false;
+   return GlobalVariableCheck(MakePartialGvNameById(pos_id));
+}
+
+void MarkPartialDoneById(ulong pos_id)
+{
+   if(pos_id == 0) return;
+   GlobalVariableSet(MakePartialGvNameById(pos_id), (double)TimeCurrent());
+}
+
+bool IsActivePositionIdentifier(ulong pos_id, const ulong &active_ids[])
+{
+   int n = ArraySize(active_ids);
+   for(int i = 0; i < n; i++)
+      if(active_ids[i] == pos_id) return true;
+   return false;
+}
+
+void CleanupClosedPartialGlobalsById()
+{
+   // 1. 現在の自EA・自銘柄ポジションの POSITION_IDENTIFIER を収集
+   ulong active_ids[];
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket == 0) continue;
+      if(PositionGetString(POSITION_SYMBOL) != _Symbol) continue;
+      if((ulong)PositionGetInteger(POSITION_MAGIC) != InpMagicNumber) continue;
+
+      ulong pos_id = (ulong)PositionGetInteger(POSITION_IDENTIFIER);
+      if(pos_id == 0) continue;
+
+      int n = ArraySize(active_ids);
+      ArrayResize(active_ids, n + 1);
+      active_ids[n] = pos_id;
+   }
+
+   // 2. 消滅したIDのGVを削除し、生存中IDはタイムスタンプを更新して延命
+   string prefix = MakePartialGvPrefix();
+   int prefix_len = StringLen(prefix);
+   int total = GlobalVariablesTotal();
+
+   for(int i = total - 1; i >= 0; i--)
+   {
+      string name = GlobalVariableName(i);
+      if(StringFind(name, prefix) != 0) continue;
+
+      string id_str = StringSubstr(name, prefix_len);
+      ulong pos_id = (ulong)StringToInteger(id_str);
+
+      if(pos_id == 0 || !IsActivePositionIdentifier(pos_id, active_ids))
+      {
+         GlobalVariableDel(name);
+      }
+      else
+      {
+         GlobalVariableSet(name, (double)TimeCurrent());
+      }
+   }
+}
